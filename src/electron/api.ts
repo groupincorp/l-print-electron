@@ -11,6 +11,12 @@ import { mainWindow } from "./main";
 import { getPrinterStatuses } from "./printers";
 import { getFirewallStatus, addFirewallRule } from "./lib/firewall";
 import { setPrintQueueCredentials } from "./lib/print-queue-api";
+import type { TicketRef } from "./lib/ticket-printer";
+import {
+  getTicketPrinter,
+  notifyStaff,
+  openPrintLogFolder,
+} from "./lib/ticket-service";
 
 ipcMain.handle(
   "node-version",
@@ -38,6 +44,47 @@ ipcMain.handle(
     return createPrintJob(data, option);
   },
 );
+
+// A print_queue ticket: printed at most once, also across restarts.
+ipcMain.handle(
+  "print-ticket",
+  async (
+    _,
+    ticket: TicketRef,
+    data: PosPrintData[],
+    option: PosPrintOptions,
+    force: boolean,
+  ) => {
+    const printerName = option.printerName ?? "";
+    const result = await getTicketPrinter().print(
+      ticket,
+      printerName,
+      force,
+      () => createPrintJob(data, option),
+    );
+    if (result.status === "uncertain") {
+      notifyStaff(
+        `Check ticket #${result.ids.join(", ")}`,
+        `${printerName}: it may not have printed. Click to choose what to do.`,
+        () => {
+          mainWindow?.show();
+          mainWindow?.focus();
+        },
+      );
+    }
+    return result;
+  },
+);
+
+ipcMain.handle("confirm-ticket-printed", (_, ticket: TicketRef) =>
+  getTicketPrinter().confirmPrinted(ticket),
+);
+
+ipcMain.handle("forget-ticket", (_, ticket: TicketRef) =>
+  getTicketPrinter().forget(ticket),
+);
+
+ipcMain.handle("open-print-logs", () => openPrintLogFolder());
 
 ipcMain.handle("get-printers", async () => {
   return getPrinterStatuses();

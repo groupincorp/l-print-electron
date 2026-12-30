@@ -12,6 +12,7 @@ import { createPrintJob, resolvePageSize } from "./render";
 import type { PosPrintData } from "electron-pos-printer";
 import fs from "fs";
 import { deletePrintQueueRows } from "./lib/print-queue-api";
+import { getPrintLog } from "./lib/ticket-service";
 
 const HOST = "0.0.0.0";
 const PORT = 8181;
@@ -208,15 +209,7 @@ async function printKitchenTicket(
     pageSize: "80mm",
     boolean: true,
   });
-  // "timeout" is truthy - branch on it before any boolean check, or a
-  // timed-out ticket reports success and its print_queue row gets deleted
-  // without anyone knowing whether the paper came out.
-  if (result === "timeout") {
-    throw new Error(
-      "Print timed out — check the printer; the job may still be in the Windows print spooler",
-    );
-  }
-  if (!result) throw new Error("Printer returned failure");
+  if (result.status !== "printed") throw new Error(result.reason);
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -308,6 +301,13 @@ async function handleMessage(ws: WebSocket, raw: string) {
   sendJson(ws, { type: "ack", jobId, items: contents.length });
 
   const isKitchenTicket = printInfo.type === "kitchen_ticket";
+  const logInfo = {
+    jobId,
+    ids: payload.queueId ?? undefined,
+    printer: printerName,
+    type: printInfo.type,
+  };
+  getPrintLog().write("direct-received", logInfo);
   if (isKitchenTicket) setKitchenTicketPrinting(printerName, true);
 
   const previous = printerChains.get(printerName) ?? Promise.resolve();
@@ -332,6 +332,10 @@ async function handleMessage(ws: WebSocket, raw: string) {
   const ok = results.every((r) => r.ok);
   log(`Print job ${jobId} finished — ${ok ? "OK" : "with errors"}`);
   sendJson(ws, { type: "job_result", jobId, ok, results });
+  getPrintLog().write(ok ? "direct-printed" : "direct-failed", {
+    ...logInfo,
+    reason: results.find((r) => !r.ok)?.error,
+  });
 
   // Kitchen tickets are pushed straight from a POS terminal as a speed-up
   // over the 10s print_queue poller, which normally deletes a row itself

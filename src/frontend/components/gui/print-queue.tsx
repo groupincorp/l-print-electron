@@ -2,6 +2,7 @@
 import { Button } from "@/components/ui/button";
 import {
   queueManager,
+  type HeldTicket,
   type PrinterQueueState,
   type QueueStatus,
 } from "@/lib/queue-manager";
@@ -218,6 +219,65 @@ function StatCard({
   );
 }
 
+// ── Held ticket ───────────────────────────────────────────────────────────────
+
+/** A ticket that may or may not have printed: staff check the paper and choose. */
+function HeldTicketRow({
+  held,
+  content,
+  onPrintAgain,
+  onConfirmPrinted,
+}: {
+  held: HeldTicket;
+  content: PosPrintData[] | undefined;
+  onPrintAgain: () => void;
+  onConfirmPrinted: () => void;
+}) {
+  const lines = (Array.isArray(content) ? content : [])
+    .filter((i) => i.type === "text")
+    .map((i) => i.value?.trim() ?? "")
+    .filter((v) => v && !/^[-*=~]+$/.test(v));
+
+  return (
+    <div className="px-4 py-3 bg-amber-50 dark:bg-amber-950/20 border-b border-border">
+      <div className="flex items-start justify-between gap-4">
+        <div className="min-w-0">
+          <p className="text-[13px] font-semibold text-foreground">
+            Did ticket #{held.ids.join(", ")} print?
+          </p>
+          <p className="text-[12px] text-muted-foreground">
+            {held.reason}. Check the paper at the printer, and the Windows print
+            queue, before printing it again.
+          </p>
+          <div className="mt-1.5 text-[12px] text-foreground">
+            {lines.map((line, i) => (
+              <div key={i}>{line}</div>
+            ))}
+          </div>
+        </div>
+        <div className="flex flex-col gap-1.5 flex-shrink-0">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={onConfirmPrinted}
+            className="h-7 px-2 text-[12px]"
+          >
+            Already printed
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={onPrintAgain}
+            className="h-7 px-2 text-[12px]"
+          >
+            Print again
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ── PrinterQueueCard ──────────────────────────────────────────────────────────
 
 function PrinterQueueCard({
@@ -301,6 +361,20 @@ function PrinterQueueCard({
           </button>
         </div>
       </div>
+
+      {queue.held.map((held) => (
+        <HeldTicketRow
+          key={held.jobId}
+          held={held}
+          content={queue.jobs.find((j) => j.id === held.jobId)?.content}
+          onPrintAgain={() =>
+            queueManager.printAgain(queue.printerName, held.jobId)
+          }
+          onConfirmPrinted={() =>
+            void queueManager.confirmPrinted(queue.printerName, held.jobId)
+          }
+        />
+      ))}
 
       {/* ── Job list ── */}
       {open &&
@@ -426,11 +500,11 @@ export function PrintQueue({ token, onQueueCountChange }: Props) {
     const offKitchenWs = backend.onKitchenWsPrintStatus?.(
       ({ printerName, active }) => {
         if (active) {
-          console.log(`Kitchen WS print active on ${printerName} → pausing poller`);
-          queueManager.pause(printerName);
+          console.log(`Kitchen WS print active on ${printerName} → holding poller`);
+          queueManager.setBusy(printerName, true);
         } else {
-          console.log(`Kitchen WS print done on ${printerName} → resuming poller`);
-          queueManager.resume(printerName);
+          console.log(`Kitchen WS print done on ${printerName} → releasing poller`);
+          queueManager.setBusy(printerName, false);
         }
       },
     );
@@ -451,6 +525,7 @@ export function PrintQueue({ token, onQueueCountChange }: Props) {
       isHandlerRegistered.current = false;
       offCron?.();
       offKitchenWs?.();
+      queueManager.clearBusy();
       queueManager.detach(setQueues);
     };
   }, [token, fetchAndSync]);
@@ -553,6 +628,16 @@ export function PrintQueue({ token, onQueueCountChange }: Props) {
 
           <div className="flex items-center gap-2">
             <PrintTestButton />
+
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void backend.openPrintLogs()}
+              className="h-8 text-[12px] gap-1.5"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              Print Logs
+            </Button>
 
             <Button
               variant="outline"

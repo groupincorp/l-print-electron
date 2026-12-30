@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { contextBridge, ipcRenderer } from "electron";
+import type { TicketPrintResult, TicketRef } from "./lib/ticket-printer";
 import type { PrintResult } from "./render";
 
 export const backend = {
@@ -32,12 +33,24 @@ export const backend = {
     ipcRenderer.on("kitchen-ws-print-status", listener);
     return () => ipcRenderer.removeListener("kitchen-ws-print-status", listener);
   },
-  // Resolves "timeout" (truthy!) when the printer never reported back - the
-  // job is probably already spooled, so callers must not blindly reprint.
-  // See PrintResult in render.ts.
+  // One-off print (test page). Queue tickets go through printTicket.
   printJob: async (printData: any[], options: any): Promise<PrintResult> => {
     return await ipcRenderer.invoke("create-print-job", printData, options);
   },
+  // Prints a print_queue ticket unless it was printed before; see TicketPrinter.
+  printTicket: async (
+    ticket: TicketRef,
+    printData: any[],
+    options: any,
+    force: boolean,
+  ): Promise<TicketPrintResult> =>
+    await ipcRenderer.invoke("print-ticket", ticket, printData, options, force),
+  confirmTicketPrinted: async (ticket: TicketRef): Promise<void> =>
+    await ipcRenderer.invoke("confirm-ticket-printed", ticket),
+  forgetTicket: async (ticket: TicketRef): Promise<void> =>
+    await ipcRenderer.invoke("forget-ticket", ticket),
+  openPrintLogs: async (): Promise<void> =>
+    await ipcRenderer.invoke("open-print-logs"),
   getPrinters: async (): Promise<
     Array<{
       name: string;

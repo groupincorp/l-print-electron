@@ -1,5 +1,6 @@
 import { BrowserWindow } from "electron";
 import type { PosPrintData, PosPrintOptions } from "electron-pos-printer";
+import { randomUUID } from "crypto";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -179,30 +180,32 @@ ${option.footer ? `<footer>${option.footer}</footer>` : ""}
 // ─── Public API ───────────────────────────────────────────────────────────────
 
 /**
- * `true` printed, `false` the printer rejected the job, `"timeout"` we never
- * heard back.
- *
- * "timeout" is deliberately NOT `false`: by the time it fires, Chromium has
- * already handed the document to the Windows spooler and nothing here can
- * take it back. Treating that as a plain failure is what let a jammed
- * spooler collect one re-spooled copy per retry and print them all at once
- * when it cleared. Callers must branch on it explicitly rather than
- * reprinting - and note it is truthy, so a bare `if (!result)` is a bug.
+ * - `printed`: Windows accepted the job.
+ * - `failed`: the ticket was never handed to Windows; safe to send again.
+ * - `uncertain`: it was handed over and then failed or never answered. Paper
+ *   may still come out, so sending it again can print it twice - staff decide.
  */
-export type PrintResult = boolean | "timeout";
+export type PrintResult =
+  | { status: "printed" }
+  | { status: "failed"; reason: string }
+  | { status: "uncertain"; reason: string };
+
+/** Chromium refuses these before anything reaches the print spooler. */
+const NOT_SENT = /invalid (printer settings|devicename)/i;
 
 export async function createPrintJob(
   data: PosPrintData[],
   option: PosPrintOptions,
 ): Promise<PrintResult> {
   const html = await buildReceiptHtml(data, option);
-  const tmpFile = path.join(os.tmpdir(), `receipt_${Date.now()}.html`);
+  const tmpFile = path.join(os.tmpdir(), `receipt_${randomUUID()}.html`);
   fs.writeFileSync(tmpFile, html, "utf-8");
 
   const win = new BrowserWindow({ show: false });
 
   return new Promise<PrintResult>((resolve) => {
     let settled = false;
+    let handedOver = false;
 
     const cleanup = (result: PrintResult) => {
       if (settled) return;
@@ -217,22 +220,25 @@ export async function createPrintJob(
       resolve(result);
     };
 
-    // No callback from Chromium in time (its own IPC gives up around 30s).
-    // The job is most likely sitting in the spooler, so report "unknown"
-    // rather than failure - see PrintResult.
+    // No callback from Chromium in time (its own IPC gives up around 30s). If
+    // the page never finished loading (slow internet for the font or logo),
+    // nothing was sent; otherwise the job may be in the spooler.
     const timeoutId = setTimeout(() => {
-      console.error(
-        "[LabelPrint] Print job timed out — printer may be jammed or offline; the job may already be in the Windows print spooler",
+      cleanup(
+        handedOver
+          ? { status: "uncertain", reason: "The printer did not answer in time" }
+          : { status: "failed", reason: "The ticket took too long to load" },
       );
-      cleanup("timeout");
     }, 25_000);
 
     win.webContents.once("did-fail-load", (_e, code, desc) => {
       console.error(`[LabelPrint] HTML load failed (${code}): ${desc}`);
-      cleanup(false);
+      cleanup({ status: "failed", reason: `Ticket failed to load: ${desc}` });
     });
 
     win.webContents.once("did-finish-load", () => {
+      if (settled) return;
+      handedOver = true;
       win.webContents.print(
         {
           silent: option.silent ?? true,
@@ -258,7 +264,15 @@ export async function createPrintJob(
           if (!success) {
             console.error("[LabelPrint] Receipt print failed:", failureReason);
           }
-          cleanup(success);
+          if (success) {
+            cleanup({ status: "printed" });
+            return;
+          }
+          const reason = failureReason || "Print job failed";
+          cleanup({
+            status: NOT_SENT.test(reason) ? "failed" : "uncertain",
+            reason,
+          });
         },
       );
     });

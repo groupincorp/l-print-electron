@@ -13,6 +13,15 @@ export interface PrinterQueueState {
   isHalted: boolean;
   currentJobId: number | null;
   lastError: string | null;
+  /** Tickets that may or may not have printed; staff choose what to do. */
+  held: HeldTicket[];
+}
+
+export interface HeldTicket {
+  jobId: number;
+  /** The rows in doubt; a grouped ticket may contain newer rows as well. */
+  ids: number[];
+  reason: string;
 }
 
 type ChangeListener = (queues: PrinterQueueState[]) => void;
@@ -26,12 +35,23 @@ type ChangeListener = (queues: PrinterQueueState[]) => void;
 const MAX_ATTEMPTS = 3;
 
 /**
+ * One doubtful ticket is held while the rest keep printing. This many in a row
+ * means the printer itself has a problem, so its queue stops.
+ */
+const MAX_UNCERTAIN_IN_A_ROW = 2;
+
+/**
  * How long a row stays blocked from re-entering a queue after its paper
  * already came out. Covers the window where the server still lists the row
  * because the delete failed, or because an in-flight GET was issued before
  * the delete landed.
  */
 const PRINTED_SUPPRESSION_MS = 5 * 60_000;
+
+/** Rows belong to one server; ids from another server are other tickets. */
+function ticketRef(ids: number[]) {
+  return { scope: localStorage.getItem("server-endpoint") ?? "", ids };
+}
 
 /** Background retry delays for the post-print delete before giving up. */
 const DELETE_RETRY_DELAYS_MS = [3_000, 10_000];
@@ -63,6 +83,12 @@ export class QueueManager {
   private attempts = new Map<string, number>();
   /** Row id -> timestamp until which it must not be re-queued. */
   private recentlyPrinted = new Map<number, number>();
+  /** Uncertain results in a row, per printer. */
+  private uncertainStreak = new Map<string, number>();
+  /** Jobs staff asked to print again, keyed by String(job.id). */
+  private printAgainJobs = new Set<string>();
+  /** Printers in use by a directly pushed ticket. */
+  private busy = new Set<string>();
   /** Set by destroy(); every loop checks it so nothing prints after teardown. */
   private stopped = false;
 
@@ -93,6 +119,7 @@ export class QueueManager {
         isHalted: false,
         currentJobId: null,
         lastError: null,
+        held: [],
       });
     }
     return this.queues.get(printerName)!;
@@ -145,16 +172,14 @@ export class QueueManager {
       }
 
       queue.jobs = updated;
+      queue.held = queue.held.filter((h) =>
+        updated.some((j) => j.id === h.jobId),
+      );
 
       // Kick off processing after sync has fully emitted — defer so that
       // run() never races with sync's own pruneEmpty/emit calls. A halted
       // queue is left alone until the operator presses Resume.
-      if (
-        !this.processing.get(printer) &&
-        !this.halted.has(printer) &&
-        queue.isEnabled &&
-        updated.length > 0
-      ) {
+      if (!this.processing.get(printer) && this.nextJob(queue)) {
         queueMicrotask(() => this.run(printer));
       }
     }
@@ -164,12 +189,31 @@ export class QueueManager {
     this.emit();
   }
 
+  /** The next ticket to print, or undefined when there is nothing to do now. */
+  private nextJob(queue: PrinterQueueState): table_print_queue | undefined {
+    const { printerName } = queue;
+    if (
+      this.stopped ||
+      !queue.isEnabled ||
+      this.halted.has(printerName) ||
+      this.busy.has(printerName)
+    ) {
+      return undefined;
+    }
+    return queue.jobs.find(
+      (j) => j.id != null && !queue.held.some((h) => h.jobId === j.id),
+    );
+  }
+
   /** Remove a specific job from a printer's local queue (e.g. after manual delete). */
   removeJob(printerName: string, jobId: number) {
     const queue = this.queues.get(printerName);
     if (!queue || queue.currentJobId === jobId) return; // don't remove in-flight
+    const removed = queue.jobs.find((j) => j.id === jobId);
     queue.jobs = queue.jobs.filter((j) => j.id !== jobId);
+    queue.held = queue.held.filter((h) => h.jobId !== jobId);
     this.attempts.delete(String(jobId));
+    if (removed) this.forget(jobIds(removed));
     // The queue's contents changed, so whatever halted it may be gone.
     this.halted.delete(printerName);
     queue.isHalted = false;
@@ -219,6 +263,7 @@ export class QueueManager {
     for (let attempt = 0; !this.stopped; attempt++) {
       try {
         await requestDatabase("/api/print-queue/delete", "DELETE", { ids });
+        this.forget(ids);
         return;
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Unknown error";
@@ -236,6 +281,29 @@ export class QueueManager {
         await sleep(DELETE_RETRY_DELAYS_MS[attempt]);
       }
     }
+  }
+
+  /** The server dropped these rows, so they no longer need remembering. */
+  private forget(ids: number[]) {
+    backend.forgetTicket(ticketRef(ids)).catch((err) => {
+      console.error(`Could not forget row(s) ${ids.join(",")}:`, err);
+    });
+  }
+
+  /** Paper came out for these rows: never queue them again, clear them. */
+  private finishPrinted(
+    queue: PrinterQueueState,
+    jobId: number,
+    ids: number[],
+  ) {
+    // Block the rows and drop the job locally BEFORE the delete is attempted,
+    // so a failed delete can't send this ticket to the printer again.
+    const until = Date.now() + PRINTED_SUPPRESSION_MS;
+    for (const id of ids) this.recentlyPrinted.set(id, until);
+    queue.jobs = queue.jobs.filter((j) => j.id !== jobId);
+    queue.held = queue.held.filter((h) => h.jobId !== jobId);
+    this.attempts.delete(String(jobId));
+    void this.deleteRows(ids, queue.printerName);
   }
 
   /**
@@ -269,13 +337,9 @@ export class QueueManager {
     let halted = false;
 
     try {
-      while (!this.stopped && queue.isEnabled && queue.jobs.length > 0) {
-        const job = queue.jobs[0];
-
-        if (!job?.id) {
-          queue.jobs.shift();
-          continue;
-        }
+      for (;;) {
+        const job = this.nextJob(queue);
+        if (job?.id == null) break;
 
         const key = String(job.id);
         const failures = this.attempts.get(key) ?? 0;
@@ -295,10 +359,7 @@ export class QueueManager {
         queue.currentJobId = job.id;
         this.emit();
 
-        let printed = false;
-        let timedOut = false;
-        let failure: string | null = null;
-
+        let result: Awaited<ReturnType<typeof backend.printTicket>>;
         try {
           const option: PosPrintOptions = {
             preview: false,
@@ -311,57 +372,61 @@ export class QueueManager {
             boolean: true,
           };
 
-          const result = await backend.printJob(
+          result = await backend.printTicket(
+            ticketRef(jobIds(job)),
             job.content as PosPrintData[],
             option,
+            this.printAgainJobs.has(key),
           );
-          // "timeout" is truthy - check it before treating the result as a
-          // boolean, or a spooled job counts as printed.
-          if (result === "timeout") {
-            timedOut = true;
-          } else {
-            printed = !!result;
-            if (!printed) failure = "Printer returned failure";
-          }
         } catch (err) {
-          failure = err instanceof Error ? err.message : "Unknown error";
+          // The call itself broke, so it may or may not have printed.
+          result = {
+            status: "uncertain",
+            reason: err instanceof Error ? err.message : "Unknown error",
+            ids: jobIds(job),
+            sent: true,
+          };
         }
+        this.printAgainJobs.delete(key);
 
-        if (timedOut) {
-          // We never learned whether the paper came out, and the job is
-          // most likely sitting in the Windows spooler where we can't
-          // recall it. Retrying would just re-spool it - stop and let the
-          // operator decide instead.
-          halted = true;
-          this.haltQueue(
-            queue,
-            printerName,
-            `Job #${job.id} timed out — the printer may be jammed or offline, and the job may already be in the Windows print spooler. Clear the printer, then press Resume — or delete the job if it did come out.`,
-          );
-          break;
-        }
+        const printed = result.status === "printed";
+        if (printed) this.uncertainStreak.delete(printerName);
 
-        if (printed) {
-          // Paper is out. Block the row and drop it locally BEFORE the
-          // delete is attempted, so a failed delete can never send this
-          // receipt through the printer a second time.
-          const ids = jobIds(job);
-          const until = Date.now() + PRINTED_SUPPRESSION_MS;
-          for (const id of ids) this.recentlyPrinted.set(id, until);
-
-          queue.jobs = queue.jobs.filter((j) => j.id !== job.id);
+        if (result.status === "uncertain") {
+          // Sending it again could print it twice, so staff decide.
+          queue.held = [
+            ...queue.held,
+            { jobId: job.id, ids: result.ids, reason: result.reason },
+          ];
           this.attempts.delete(key);
+          const streak =
+            (this.uncertainStreak.get(printerName) ?? 0) +
+            (result.sent ? 1 : 0);
+          this.uncertainStreak.set(printerName, streak);
+          if (streak >= MAX_UNCERTAIN_IN_A_ROW) {
+            halted = true;
+            this.haltQueue(
+              queue,
+              printerName,
+              `${streak} tickets in a row may not have printed. Check the printer, then press Resume.`,
+            );
+            break;
+          }
+        } else if (result.status !== "failed") {
           queue.lastError = null;
-          console.log(`[${printerName}] ✓ Job #${job.id} completed`);
-
-          void this.deleteRows(ids, printerName);
+          this.finishPrinted(
+            queue,
+            job.id,
+            result.status === "already-printed" ? result.ids : jobIds(job),
+          );
+          console.log(`[${printerName}] ✓ Job #${job.id} ${result.status}`);
         } else {
           const next = failures + 1;
           this.attempts.set(key, next);
           queue.status = "error";
-          queue.lastError = failure;
+          queue.lastError = result.reason;
           console.warn(
-            `[${printerName}] ✗ Job #${job.id} – ${failure} (attempt ${next}/${MAX_ATTEMPTS})`,
+            `[${printerName}] ✗ Job #${job.id} – ${result.reason} (attempt ${next}/${MAX_ATTEMPTS})`,
           );
           this.emit();
           if (!this.stopped) await sleep(5_000);
@@ -370,12 +435,7 @@ export class QueueManager {
         queue.currentJobId = null;
 
         // Brief pause between jobs; skip on error to re-evaluate immediately
-        if (
-          printed &&
-          !this.stopped &&
-          queue.isEnabled &&
-          queue.jobs.length > 0
-        ) {
+        if (printed && this.nextJob(queue)) {
           await sleep(500);
         }
 
@@ -390,7 +450,13 @@ export class QueueManager {
         q.currentJobId = null;
         // A halted queue keeps its error status so the card shows why it
         // stopped and the operator gets a Resume button.
-        if (!halted) q.status = q.isEnabled ? "idle" : "paused";
+        if (!halted) {
+          q.status = !q.isEnabled
+            ? "paused"
+            : q.held.length > 0
+              ? "error"
+              : "idle";
+        }
       }
       this.processing.set(printerName, false);
       this.pruneEmpty();
@@ -414,12 +480,61 @@ export class QueueManager {
     // job in this queue a clean slate.
     this.halted.delete(printerName);
     q.isHalted = false;
+    this.uncertainStreak.delete(printerName);
     for (const job of q.jobs) this.attempts.delete(String(job.id));
     q.lastError = null;
     if (!this.processing.get(printerName)) {
-      q.status = "idle";
-      if (q.jobs.length > 0) void this.run(printerName);
+      q.status = q.held.length > 0 ? "error" : "idle";
+      if (this.nextJob(q)) void this.run(printerName);
     }
+    this.emit();
+  }
+
+  /**
+   * A directly pushed ticket is using this printer. Separate from pause and
+   * resume, so finishing it can't restart a queue that staff paused or that
+   * stopped because of a printer problem.
+   */
+  setBusy(printerName: string, busy: boolean) {
+    if (busy) {
+      this.busy.add(printerName);
+      return;
+    }
+    this.busy.delete(printerName);
+    const q = this.queues.get(printerName);
+    if (q && this.nextJob(q)) void this.run(printerName);
+  }
+
+  /** The screen that reports busy printers closed; don't leave any blocked. */
+  clearBusy() {
+    for (const name of [...this.busy]) this.setBusy(name, false);
+  }
+
+  /** Staff found the paper of a held ticket. */
+  async confirmPrinted(printerName: string, jobId: number) {
+    const q = this.queues.get(printerName);
+    const held = q?.held.find((h) => h.jobId === jobId);
+    if (!q || !held) return;
+    await backend.confirmTicketPrinted(ticketRef(held.ids));
+    this.finishPrinted(q, jobId, held.ids);
+    this.afterDecision(q);
+  }
+
+  /** Staff found no paper for a held ticket. */
+  printAgain(printerName: string, jobId: number) {
+    const q = this.queues.get(printerName);
+    if (!q?.held.some((h) => h.jobId === jobId)) return;
+    q.held = q.held.filter((h) => h.jobId !== jobId);
+    this.printAgainJobs.add(String(jobId));
+    this.afterDecision(q);
+  }
+
+  private afterDecision(q: PrinterQueueState) {
+    if (!this.processing.get(q.printerName) && !q.isHalted && q.isEnabled) {
+      q.status = q.held.length > 0 ? "error" : "idle";
+      if (this.nextJob(q)) void this.run(q.printerName);
+    }
+    this.pruneEmpty();
     this.emit();
   }
 
@@ -447,6 +562,9 @@ export class QueueManager {
     this.halted.clear();
     this.attempts.clear();
     this.recentlyPrinted.clear();
+    this.uncertainStreak.clear();
+    this.printAgainJobs.clear();
+    this.busy.clear();
   }
 }
 
